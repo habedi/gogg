@@ -84,7 +84,7 @@ gogg login
 
 > [!IMPORTANT]
 > Since version `0.5.0` users can log in to their GOG account from the GUI.
-> So it's not strictly necessary for them to have of [Google Chrome](https://www.google.com/chrome/), [Chromium](https://www.chromium.org/), or
+> So it's not strictly necessary for them to have one of [Google Chrome](https://www.google.com/chrome/), [Chromium](https://www.chromium.org/), or
 > [Microsoft Edge](https://www.microsoft.com/edge) browsers installed on their machines.
 > **And Any modern web browser should work**.
 
