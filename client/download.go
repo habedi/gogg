@@ -768,11 +768,24 @@ func DownloadGameFiles(
 
 	var tasks []downloadTask
 	var tasksMutex sync.Mutex
+	expectedBySelection := make(map[selectionKey]int)
+	incompleteSelections := make(map[selectionKey]bool)
 
 	enqueue := func(t downloadTask) {
 		tasksMutex.Lock()
 		defer tasksMutex.Unlock()
 		tasks = append(tasks, t)
+		if t.installer != nil {
+			expectedBySelection[selectionKeyFor(t.installer)]++
+		}
+	}
+	markIncomplete := func(info *InstallerInfo) {
+		if info == nil {
+			return
+		}
+		tasksMutex.Lock()
+		defer tasksMutex.Unlock()
+		incompleteSelections[selectionKeyFor(info)] = true
 	}
 
 	var enqueueErr error
@@ -781,7 +794,7 @@ func DownloadGameFiles(
 	go func() {
 		defer wg.Done()
 		enqueueErr = func() error {
-			if err := enqueueGameFiles(ctx, enqueue, game, gameLanguage, platformName, "", resumeFlag, flattenFlag, skipPatchesFlag, options.Cleanup); err != nil {
+			if err := enqueueGameFiles(ctx, enqueue, game, gameLanguage, platformName, "", resumeFlag, flattenFlag, skipPatchesFlag, markIncomplete); err != nil {
 				return err
 			}
 			if extrasFlag {
@@ -790,7 +803,7 @@ func DownloadGameFiles(
 				}
 			}
 			if dlcFlag {
-				if err := enqueueDLCs(ctx, enqueue, &game, gameLanguage, platformName, extrasFlag, resumeFlag, flattenFlag, skipPatchesFlag, options.Cleanup); err != nil {
+				if err := enqueueDLCs(ctx, enqueue, &game, gameLanguage, platformName, extrasFlag, resumeFlag, flattenFlag, skipPatchesFlag, markIncomplete); err != nil {
 					return err
 				}
 			}
@@ -834,11 +847,26 @@ func DownloadGameFiles(
 			log.Warn().Err(err).Msg("Could not save file manifest")
 		}
 		if options.Cleanup != nil {
-			if err != nil || len(brought) != len(tasks) {
+			if err != nil {
 				options.Cleanup.incomplete = true
-				log.Warn().Msg("Skipping installer cleanup because the download or its manifest is incomplete")
+				log.Warn().Msg("Skipping installer cleanup because the manifest could not be saved")
 			} else {
-				options.Cleanup.passes = append(options.Cleanup.passes, installerPass{manifestDir, brought})
+				broughtBySelection := make(map[selectionKey]int)
+				for _, f := range brought {
+					if f.Installer != nil {
+						broughtBySelection[selectionKeyFor(f.Installer)]++
+					}
+				}
+				for key, expected := range expectedBySelection {
+					if broughtBySelection[key] != expected {
+						incompleteSelections[key] = true
+					}
+				}
+				options.Cleanup.passes = append(options.Cleanup.passes, installerPass{
+					dir:        manifestDir,
+					files:      brought,
+					incomplete: incompleteSelections,
+				})
 			}
 		}
 	}
@@ -881,12 +909,29 @@ func writeFileManifest(path string, fresh []DownloadedFile) error {
 	for _, entry := range fresh {
 		old, exists := entries[entry.Path]
 		if exists {
-			entry.Shared = old.Shared || !sameSelection(old.Installer, entry.Installer)
+			entry.Shared = old.Shared || (old.Installer != nil && entry.Installer != nil && !sameSelection(old.Installer, entry.Installer))
 		}
 		if entry.resumed {
+			fullPath := entry.Path
+			if !filepath.IsAbs(fullPath) {
+				fullPath = filepath.Join(filepath.Dir(path), entry.Path)
+			}
 			if exists {
 				old.Shared = entry.Shared
+				if !old.Shared && entry.Installer != nil && (old.Installer == nil || sameSelection(old.Installer, entry.Installer)) {
+					old.Installer = entry.Installer
+				}
+				if old.MD5 == "" || old.SizeBytes != entry.SizeBytes {
+					if sum := md5OfFile(fullPath); sum != "" {
+						old.MD5 = sum
+						old.SizeBytes = entry.SizeBytes
+					}
+				}
 				entries[entry.Path] = old
+			} else if sum := md5OfFile(fullPath); sum != "" {
+				entry.MD5 = sum
+				entry.DownloadedAt = time.Now().UTC()
+				entries[entry.Path] = entry
 			}
 			continue
 		}
@@ -951,7 +996,7 @@ func buildManualURL(u string) string {
 	return fmt.Sprintf("https://embed.gog.com%s", u)
 }
 
-func enqueueGameFiles(ctx context.Context, enqueue func(downloadTask), game Game, lang, platform, subDirPrefix string, resume, flatten, skipPatches bool, cleanup *InstallerCleanup) error {
+func enqueueGameFiles(ctx context.Context, enqueue func(downloadTask), game Game, lang, platform, subDirPrefix string, resume, flatten, skipPatches bool, markIncomplete func(*InstallerInfo)) error {
 	for _, download := range game.Downloads {
 		if !strings.EqualFold(download.Language, lang) {
 			continue
@@ -964,18 +1009,18 @@ func enqueueGameFiles(ctx context.Context, enqueue func(downloadTask), game Game
 				continue
 			}
 			for _, file := range files {
+				info := &InstallerInfo{GameID: game.ID, Product: game.Title, Platform: name, Language: download.Language, DLC: subDirPrefix != ""}
+				if file.Version != nil {
+					info.Version = *file.Version
+				}
 				if file.ManualURL == nil || *file.ManualURL == "" {
-					if cleanup != nil {
-						cleanup.incomplete = true
+					if markIncomplete != nil {
+						markIncomplete(info)
 					}
 					continue
 				}
 				if skipPatches && (strings.Contains(strings.ToLower(*file.ManualURL), "patch") || strings.Contains(strings.ToLower(file.Name), "patch")) {
 					continue
-				}
-				info := &InstallerInfo{GameID: game.ID, Product: game.Title, Platform: name, Language: download.Language, DLC: subDirPrefix != ""}
-				if file.Version != nil {
-					info.Version = *file.Version
 				}
 				task := downloadTask{
 					installer: info,
@@ -1023,7 +1068,7 @@ func enqueueExtras(ctx context.Context, enqueue func(downloadTask), extras []Ext
 	return nil
 }
 
-func enqueueDLCs(ctx context.Context, enqueue func(downloadTask), game *Game, lang, platform string, extras, resume, flatten, skipPatches bool, cleanup *InstallerCleanup) error {
+func enqueueDLCs(ctx context.Context, enqueue func(downloadTask), game *Game, lang, platform string, extras, resume, flatten, skipPatches bool, markIncomplete func(*InstallerInfo)) error {
 	// A DLC's files are marked as they are queued, so that what verifies them
 	// later does not mistake them for the base game's.
 	enqueueDLCFile := func(task downloadTask) {
@@ -1033,7 +1078,7 @@ func enqueueDLCs(ctx context.Context, enqueue func(downloadTask), game *Game, la
 	for _, dlc := range game.DLCs {
 		dlcSubDir := filepath.Join("dlcs", SanitizePath(dlc.Title))
 		dlcGame := Game{ID: game.ID, Title: dlc.Title, Downloads: dlc.ParsedDownloads}
-		if err := enqueueGameFiles(ctx, enqueueDLCFile, dlcGame, lang, platform, dlcSubDir, resume, flatten, skipPatches, cleanup); err != nil {
+		if err := enqueueGameFiles(ctx, enqueueDLCFile, dlcGame, lang, platform, dlcSubDir, resume, flatten, skipPatches, markIncomplete); err != nil {
 			return err
 		}
 		if extras {

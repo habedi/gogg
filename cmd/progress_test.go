@@ -49,3 +49,29 @@ func TestCliProgressWriter_ParsesTheStream(t *testing.T) {
 	_, stillA := cw.fileProgress["a"]
 	require.False(t, stillA, "a finished file is no longer shown as in flight")
 }
+
+func TestCliProgressWriter_FitsTerminalWidth(t *testing.T) {
+	inFlight := map[string]struct{ current, total int64 }{
+		"setup_the_witcher_3_wild_hunt_4.04_(64bit)_(85116)-1.bin": {15, 40},
+		"setup_the_witcher_3_wild_hunt_4.04_(64bit)_(85116)-2.bin": {12, 40},
+		"setup_the_witcher_3_wild_hunt_4.04_(64bit)_(85116)-3.bin": {17, 40},
+		"setup_the_witcher_3_wild_hunt_4.04_(64bit)_(85116)-4.bin": {2, 40},
+	}
+
+	cw80 := &cliProgressWriter{width: 80, fileProgress: inFlight}
+	desc80 := cw80.getFileStatusString()
+	require.LessOrEqual(t, len(desc80), 80-52)
+
+	cw120 := &cliProgressWriter{width: 120, fileProgress: inFlight}
+	desc120 := cw120.getFileStatusString()
+	require.LessOrEqual(t, len(desc120), 120-52)
+	require.Contains(t, desc120, "+2 more")
+}
+
+func TestCliProgressWriter_FinishIsSafe(t *testing.T) {
+	cw := &cliProgressWriter{}
+	cw.finish()
+	_, err := cw.Write([]byte(`{"type":"start","overall_total":100}` + "\n"))
+	require.NoError(t, err)
+	cw.finish()
+}

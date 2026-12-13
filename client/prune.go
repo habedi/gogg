@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -25,6 +26,12 @@ var gogBuildPattern = regexp.MustCompile(`^(setup_.+_)\d+(?:\.\d+)*(_\((?:32|64)
 
 // Linux and Mac packages can end in a version and a separate GOG build number.
 var packageBuildPattern = regexp.MustCompile(`^(.+_)\d+(?:\.\d+)+_(?:\((\d+)\)|(\d+))(\.(?:sh|pkg|dmg|tar\.gz))$`)
+
+// GOG Windows installers with known selection can use named updates or alphanumeric versions.
+var gogWindowsBuildAnyPattern = regexp.MustCompile(`^(setup_.+?)(_\((?:32|64)bit\))?_\((\d+)\)((?:-\d+)?\.(?:bin|exe))$`)
+
+// Linux and Mac packages with known selection can use named updates before a 4+ digit GOG build ID.
+var gogPackageBuildAnyPattern = regexp.MustCompile(`^(.+?)_(?:\((\d+)\)|(\d{4,}))(\.(?:sh|pkg|dmg|tar\.gz))$`)
 
 // parseInstallerVersion splits an installer's file name into what surrounds
 // the version and the version itself.
@@ -87,6 +94,27 @@ type InstallerInfo struct {
 	Version  string `json:"version,omitempty"`
 }
 
+type selectionKey struct {
+	gameID   int
+	product  string
+	dlc      bool
+	platform string
+	language string
+}
+
+func selectionKeyFor(info *InstallerInfo) selectionKey {
+	if info == nil {
+		return selectionKey{}
+	}
+	return selectionKey{
+		gameID:   info.GameID,
+		product:  info.Product,
+		dlc:      info.DLC,
+		platform: info.Platform,
+		language: info.Language,
+	}
+}
+
 // InstallerCleanup holds the completed passes of one download request.
 type InstallerCleanup struct {
 	passes     []installerPass
@@ -94,8 +122,9 @@ type InstallerCleanup struct {
 }
 
 type installerPass struct {
-	dir   string
-	files []DownloadedFile
+	dir        string
+	files      []DownloadedFile
+	incomplete map[selectionKey]bool
 }
 
 var fileManifestMu sync.Mutex
@@ -158,21 +187,42 @@ func pruneInstallerPass(rootPath, title string, options DownloadOptions, pass in
 	if err != nil {
 		return nil, err
 	}
+	selectedPaths := make(map[string]bool, len(pass.files))
+	badSelections := maps.Clone(pass.incomplete)
+	if badSelections == nil {
+		badSelections = make(map[selectionKey]bool)
+	}
 	current := make(map[string]DownloadedFile, len(pass.files))
 	for _, file := range pass.files {
-		if _, duplicate := current[file.Path]; duplicate || file.uncertain {
-			return nil, nil
+		selectedPaths[file.Path] = true
+		if file.Installer == nil {
+			continue
+		}
+		key := selectionKeyFor(file.Installer)
+		if prev, duplicate := current[file.Path]; duplicate {
+			badSelections[selectionKeyFor(prev.Installer)] = true
+			badSelections[key] = true
+			continue
+		}
+		if file.uncertain {
+			badSelections[key] = true
+			continue
 		}
 		current[file.Path] = file
 	}
+	pruningSelections := make(map[selectionKey]bool)
 	var candidates []DownloadedFile
 	for _, old := range entries {
-		if _, selected := current[old.Path]; selected {
+		if selectedPaths[old.Path] {
 			continue
 		}
 		for _, fresh := range pass.files {
+			if fresh.Installer == nil || badSelections[selectionKeyFor(fresh.Installer)] {
+				continue
+			}
 			if supersedes(fresh, old) {
 				candidates = append(candidates, old)
+				pruningSelections[selectionKeyFor(fresh.Installer)] = true
 				break
 			}
 		}
@@ -194,8 +244,16 @@ func pruneInstallerPass(rootPath, title string, options DownloadOptions, pass in
 		if options.LutrisLayout {
 			dir = filepath.Join(rootPath, LutrisSlug(title), "gog")
 		}
-		if options.RomMLayout && entry.Installer != nil {
-			dir = filepath.Join(rootPath, RomMPlatform(entry.Installer.Platform), SanitizePath(title))
+		if options.RomMLayout {
+			plat := ""
+			if entry.Installer != nil {
+				plat = RomMPlatform(entry.Installer.Platform)
+			} else if p := RomMPlatform(options.Platform); p != "" && p != "all" {
+				plat = p
+			}
+			if plat != "" && plat != "all" {
+				dir = filepath.Join(rootPath, plat, SanitizePath(title))
+			}
 		}
 		abs, err := filepath.Abs(dir)
 		if err != nil {
@@ -219,18 +277,24 @@ func pruneInstallerPass(rootPath, title string, options DownloadOptions, pass in
 		}
 		return rel
 	}
+	toConfirm := make(map[string]DownloadedFile)
+	for path, file := range current {
+		if pruningSelections[selectionKeyFor(file.Installer)] {
+			toConfirm[path] = file
+		}
+	}
 	for _, entry := range entries {
-		file, ok := current[entry.Path]
+		file, ok := toConfirm[entry.Path]
 		if !ok {
 			continue
 		}
 		if entry.SizeBytes != file.SizeBytes || (file.MD5 != "" && entry.MD5 != file.MD5) ||
-			!sameInstaller(entry.Installer, file.Installer) || !matchesManifest(root, localPath(entry), entry) {
+			(!entry.Shared && !sameInstaller(entry.Installer, file.Installer)) || !matchesManifest(root, localPath(entry), entry) {
 			return nil, fmt.Errorf("replacement file %q could not be confirmed", entry.Path)
 		}
-		delete(current, entry.Path)
+		delete(toConfirm, entry.Path)
 	}
-	if len(current) > 0 {
+	if len(toConfirm) > 0 {
 		return nil, fmt.Errorf("missing replacement files in %s", manifest)
 	}
 	gone := make(map[string]bool)
@@ -271,7 +335,7 @@ func sameSelection(a, b *InstallerInfo) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	return a.GameID == b.GameID && a.Product == b.Product && a.Platform == b.Platform && a.DLC == b.DLC && a.Language == b.Language
+	return selectionKeyFor(a) == selectionKeyFor(b)
 }
 
 func sameInstaller(a, b *InstallerInfo) bool {
@@ -320,6 +384,42 @@ func installerVersion(file DownloadedFile) (string, []int, string, bool) {
 	return parseInstallerVersion(name)
 }
 
+func isPatchFilename(name string) bool {
+	return strings.HasPrefix(strings.ToLower(name), "patch_")
+}
+
+func parseGOGBuildIdentity(filename string) (build int, suffix string, ok bool) {
+	if m := gogWindowsBuildAnyPattern.FindStringSubmatch(filename); m != nil {
+		id, err := strconv.Atoi(m[3])
+		if err != nil {
+			return 0, "", false
+		}
+		return id, m[2] + "_()" + m[4], true
+	}
+	if m := gogPackageBuildAnyPattern.FindStringSubmatch(filename); m != nil {
+		id, err := strconv.Atoi(m[2] + m[3])
+		if err != nil {
+			return 0, "", false
+		}
+		return id, "_build" + m[4], true
+	}
+	return 0, "", false
+}
+
+func supersedesSuffix(freshSuffix, oldSuffix string) bool {
+	if strings.HasSuffix(freshSuffix, ".bin") && strings.Contains(freshSuffix, "_()-") {
+		// The launcher identifies a complete Windows installer set.
+		return false
+	}
+	if freshSuffix == oldSuffix {
+		return true
+	}
+	// A new Windows installer may have fewer numbered parts.
+	return strings.HasSuffix(freshSuffix, "_().exe") &&
+		strings.HasPrefix(oldSuffix, strings.TrimSuffix(freshSuffix, ".exe")+"-") &&
+		strings.HasSuffix(oldSuffix, ".bin")
+}
+
 func supersedes(fresh, old DownloadedFile) bool {
 	if old.Shared || fresh.Installer == nil || filepath.Dir(fresh.Path) != filepath.Dir(old.Path) {
 		return false
@@ -329,6 +429,10 @@ func supersedes(fresh, old DownloadedFile) bool {
 		return false
 	}
 	name := filepath.Base(fresh.Path)
+	oldName := filepath.Base(old.Path)
+	if isPatchFilename(name) != isPatchFilename(oldName) {
+		return false
+	}
 	switch filepath.Ext(name) {
 	case ".exe", ".bin", ".dmg", ".pkg", ".sh", ".zip", ".rar":
 	case ".gz":
@@ -340,23 +444,26 @@ func supersedes(fresh, old DownloadedFile) bool {
 	}
 	p, v, s, ok := installerVersion(fresh)
 	op, ov, osuffix, ook := installerVersion(old)
-	if !ok || !ook || p != op || compareInstallerVersions(v, ov) <= 0 {
-		return false
-	}
-	if old.Installer == nil {
-		// Old manifests carry no language or product. Only migrate named languages in platform folders.
-		if filepath.Base(filepath.Dir(old.Path)) != info.Platform || info.DLC ||
-			!slices.Contains(strings.FieldsFunc(strings.ToLower(p), func(r rune) bool { return r == '_' || r == '-' }), strings.ToLower(info.Language)) {
+	if ok && ook && p == op {
+		if compareInstallerVersions(v, ov) <= 0 {
 			return false
 		}
+		if old.Installer == nil {
+			// Old manifests carry no language or product. Only migrate named languages in platform folders.
+			if filepath.Base(filepath.Dir(old.Path)) != info.Platform || info.DLC ||
+				!slices.Contains(strings.FieldsFunc(strings.ToLower(p), func(r rune) bool { return r == '_' || r == '-' }), strings.ToLower(info.Language)) {
+				return false
+			}
+		}
+		return supersedesSuffix(s, osuffix)
 	}
-	if strings.HasSuffix(s, ".bin") && strings.Contains(s, "_()-") {
-		// The launcher identifies a complete Windows installer set.
+	if old.Installer == nil {
 		return false
 	}
-	if s == osuffix {
-		return true
+	freshBuild, freshBuildSuffix, freshOK := parseGOGBuildIdentity(name)
+	oldBuild, oldBuildSuffix, oldOK := parseGOGBuildIdentity(oldName)
+	if !freshOK || !oldOK || freshBuild <= oldBuild {
+		return false
 	}
-	// A new Windows installer may have fewer numbered parts.
-	return strings.HasSuffix(s, "_().exe") && strings.HasPrefix(osuffix, strings.TrimSuffix(s, ".exe")+"-") && strings.HasSuffix(osuffix, ".bin")
+	return supersedesSuffix(freshBuildSuffix, oldBuildSuffix)
 }
