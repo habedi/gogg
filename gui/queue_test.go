@@ -188,3 +188,49 @@ func TestExecuteDownload_CoversEveryTickedChoice(t *testing.T) {
 	require.Equal(t, []string{"English", "Deutsch"}, written.Languages)
 	require.Equal(t, []string{"windows", "linux"}, written.Platforms)
 }
+
+func TestExecuteDownload_KeepLatestRemovesOlderInstallerInGUI(t *testing.T) {
+	app := test.NewApp()
+	defer app.Quit()
+	app.Preferences().SetBool("soundEnabled", false)
+	app.Preferences().SetBool(prefNotifications, false)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "4")
+		if r.Method != http.MethodHead {
+			_, _ = w.Write([]byte("data"))
+		}
+	}))
+	defer srv.Close()
+
+	root := t.TempDir()
+	dm := &DownloadManager{Tasks: binding.NewUntypedList()}
+
+	for _, name := range []string{"setup_game_1.0_(64bit)_(100).exe", "setup_game_2.0_(64bit)_(200).exe"} {
+		data := fmt.Sprintf(
+			`{"title":"Prune GUI Game","downloads":[["English",{"windows":[{"manualUrl":%q,"name":%q,"size":"1 MB"}]}]],"extras":[],"dlcs":[]}`,
+			srv.URL+"/"+name, name)
+		require.NoError(t, executeDownload(dm, queuedDownload{
+			authService:    stubAuthService(),
+			game:           db.Game{ID: 77, Title: "Prune GUI Game", Data: data},
+			downloadPath:   root,
+			language:       "English",
+			platformName:   "windows",
+			resumeFlag:     true,
+			flattenFlag:    true,
+			keepLatestFlag: true,
+			numThreads:     1,
+		}))
+		awaitSettled(t, dm, 77)
+	}
+
+	gameDir := filepath.Join(root, client.SanitizePath("Prune GUI Game"))
+	require.NoFileExists(t, filepath.Join(gameDir, "setup_game_1.0_(64bit)_(100).exe"))
+	require.FileExists(t, filepath.Join(gameDir, "setup_game_2.0_(64bit)_(200).exe"))
+
+	tasks := dm.tasksSnapshot()
+	require.Len(t, tasks, 2)
+	status, err := tasks[1].Status.Get()
+	require.NoError(t, err)
+	require.Contains(t, status, "Removed 1 older installer file.")
+}

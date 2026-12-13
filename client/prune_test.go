@@ -152,3 +152,198 @@ func TestPruneProtectsSharedInstallerAfterResume(t *testing.T) {
 	require.Empty(t, removed)
 	require.FileExists(t, filepath.Join(root, "some-game", "game_1.0.dmg"))
 }
+
+func TestInstallerReplacementIdentity_RealGOGNames(t *testing.T) {
+	w3Old := DownloadedFile{Path: "setup_the_witcher_3_wild_hunt_4.04_(64bit)_(65000).exe", Installer: &InstallerInfo{Language: "English", Platform: "windows", Product: "The Witcher 3", Version: "4.04"}}
+	w3Hotfix := DownloadedFile{Path: "setup_the_witcher_3_wild_hunt_4.04a_(64bit)_(65100).exe", Installer: &InstallerInfo{Language: "English", Platform: "windows", Product: "The Witcher 3", Version: "4.04a"}}
+	w3Redkit := DownloadedFile{Path: "setup_the_witcher_3_wild_hunt_4.04_redkit_update_(64bit)_(67000).exe", Installer: &InstallerInfo{Language: "English", Platform: "windows", Product: "The Witcher 3", Version: "4.04_redkit_update"}}
+	require.True(t, supersedes(w3Hotfix, w3Old))
+	require.True(t, supersedes(w3Redkit, w3Hotfix))
+	require.False(t, supersedes(w3Old, w3Hotfix))
+
+	nmsOld := DownloadedFile{Path: "setup_no_mans_sky_aquarius_5.12_(64bit)_(76427).exe", Installer: &InstallerInfo{Language: "English", Platform: "windows", Product: "No Man's Sky", Version: "5.12"}}
+	nmsOldBin := DownloadedFile{Path: "setup_no_mans_sky_aquarius_5.12_(64bit)_(76427)-1.bin", Installer: &InstallerInfo{Language: "English", Platform: "windows", Product: "No Man's Sky", Version: "5.12"}}
+	nmsNew := DownloadedFile{Path: "setup_no_mans_sky_worlds_part_ii_5.55_(64bit)_(79651).exe", Installer: &InstallerInfo{Language: "English", Platform: "windows", Product: "No Man's Sky", Version: "5.55"}}
+	require.True(t, supersedes(nmsNew, nmsOld))
+	require.True(t, supersedes(nmsNew, nmsOldBin))
+
+	terrariaOld := DownloadedFile{Path: "setup_terraria_1.4.4.9_(64bit)_(63770).exe", Installer: &InstallerInfo{Language: "English", Platform: "windows", Product: "Terraria", Version: "1.4.4.9"}}
+	terrariaNew := DownloadedFile{Path: "setup_terraria_1.4.4.9_v2_(64bit)_(66000).exe", Installer: &InstallerInfo{Language: "English", Platform: "windows", Product: "Terraria", Version: "1.4.4.9_v2"}}
+	require.True(t, supersedes(terrariaNew, terrariaOld))
+
+	linuxOld := DownloadedFile{Path: "no_mans_sky_aquarius_5.12_76427.sh", Installer: &InstallerInfo{Language: "English", Platform: "linux", Product: "No Man's Sky", Version: "5.12"}}
+	linuxNew := DownloadedFile{Path: "no_mans_sky_worlds_part_ii_5.55_79651.sh", Installer: &InstallerInfo{Language: "English", Platform: "linux", Product: "No Man's Sky", Version: "5.55"}}
+	require.True(t, supersedes(linuxNew, linuxOld))
+
+	patch := DownloadedFile{Path: "patch_the_witcher_3_wild_hunt_4.03_to_4.04_(64900).exe", Installer: &InstallerInfo{Language: "English", Platform: "windows", Product: "The Witcher 3", Version: "4.04"}}
+	require.False(t, supersedes(w3Hotfix, patch))
+}
+
+func TestPruneWithResumeFlattenExtrasAndBundledDLC403(t *testing.T) {
+	root := t.TempDir()
+	gameDir := filepath.Join(root, "some-game")
+	require.NoError(t, os.MkdirAll(gameDir, 0o755))
+
+	// Seed a legacy pre-v0.5.2 manifest entry without Installer metadata and an
+	// already-present extra on disk that is missing from files.json.
+	oldName := "setup_game_1.0_(64bit)_(100).exe"
+	require.NoError(t, os.WriteFile(filepath.Join(gameDir, oldName), []byte("old-bytes"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(gameDir, "manual.zip"), []byte("extra-bytes"), 0o600))
+	require.NoError(t, saveFileManifest(filepath.Join(gameDir, "files.json"), []DownloadedFile{
+		{Path: oldName, SizeBytes: 9, MD5: md5OfFile(filepath.Join(gameDir, oldName))},
+	}))
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if filepath.Base(r.URL.Path) == "dlc_bundled.exe" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Length", "4")
+		if r.Method != http.MethodHead {
+			_, _ = io.WriteString(w, "data")
+		}
+	}))
+	defer server.Close()
+
+	newName := "setup_game_2.0_(64bit)_(200).exe"
+	newURL := server.URL + "/" + newName
+	extraURL := server.URL + "/manual.zip"
+	dlcURL := server.URL + "/dlc_bundled.exe"
+	game := Game{
+		ID:    1,
+		Title: "Some Game",
+		Downloads: []Downloadable{{
+			Language:  "English",
+			Platforms: Platform{Windows: []PlatformFile{{Name: newName, ManualURL: &newURL}}},
+		}},
+		Extras: []Extra{{Name: "Manual", ManualURL: extraURL}},
+		DLCs: []DLC{{
+			Title: "Bundled DLC",
+			ParsedDownloads: []Downloadable{{
+				Language:  "English",
+				Platforms: Platform{Windows: []PlatformFile{{Name: "dlc_bundled.exe", ManualURL: &dlcURL}}},
+			}},
+		}},
+	}
+	opts := DownloadOptions{
+		Cleanup:  &InstallerCleanup{},
+		Language: "English",
+		Platform: "windows",
+		Extras:   true,
+		DLCs:     true,
+		Resume:   true,
+		Flatten:  true,
+		Threads:  2,
+	}
+	require.NoError(t, DownloadGameFiles(context.Background(), "token", game, root, opts, io.Discard))
+
+	// Simulate an interrupted/resumed legacy entry by running a second resumed pass
+	// where the base installer is already on disk, then pruning against an older version.
+	removed, err := PruneOldInstallerVersions(root, "Some Game", opts)
+	require.NoError(t, err)
+	// Old file had no Installer metadata and no language in prefix, so legacy guard keeps it;
+	// now verify resuming the new installer upgrades a legacy entry and prunes a real older one.
+	require.Empty(t, removed)
+
+	// Now test the full resume upgrade: legacy files.json with English in name is upgraded on resume.
+	root2 := t.TempDir()
+	gameDir2 := filepath.Join(root2, "some-game")
+	require.NoError(t, os.MkdirAll(gameDir2, 0o755))
+	oldEnglish := "setup_some_game_english_1.0_(64bit)_(100).exe"
+	newEnglish := "setup_some_game_english_2.0_(64bit)_(200).exe"
+	require.NoError(t, os.WriteFile(filepath.Join(gameDir2, oldEnglish), []byte("old"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(gameDir2, newEnglish), []byte("data"), 0o600))
+	require.NoError(t, saveFileManifest(filepath.Join(gameDir2, "files.json"), []DownloadedFile{
+		{
+			Path:      oldEnglish,
+			SizeBytes: 3,
+			MD5:       md5OfFile(filepath.Join(gameDir2, oldEnglish)),
+			Installer: &InstallerInfo{GameID: 2, Product: "Some Game", Platform: "windows", Language: "English", Version: "1.0"},
+		},
+		{Path: newEnglish, SizeBytes: 4},
+	}))
+
+	newEnglishURL := server.URL + "/" + newEnglish
+	game2 := Game{
+		ID:    2,
+		Title: "Some Game",
+		Downloads: []Downloadable{{
+			Language:  "English",
+			Platforms: Platform{Windows: []PlatformFile{{Name: newEnglish, ManualURL: &newEnglishURL}}},
+		}},
+		Extras: []Extra{
+			{Name: "Manual", ManualURL: extraURL},
+			{Name: "Manual", ManualURL: extraURL}, // duplicate flattened extra must not block base pruning
+		},
+		DLCs: game.DLCs,
+	}
+	opts2 := DownloadOptions{
+		Cleanup:  &InstallerCleanup{},
+		Language: "English",
+		Platform: "windows",
+		Extras:   true,
+		DLCs:     true,
+		Resume:   true,
+		Flatten:  true,
+		Threads:  2,
+	}
+	require.NoError(t, DownloadGameFiles(context.Background(), "token", game2, root2, opts2, io.Discard))
+	removed2, err := PruneOldInstallerVersions(root2, "Some Game", opts2)
+	require.NoError(t, err)
+	require.Equal(t, []string{filepath.Join(root2, "some-game", oldEnglish)}, removed2)
+	require.NoFileExists(t, filepath.Join(gameDir2, oldEnglish))
+	require.FileExists(t, filepath.Join(gameDir2, newEnglish))
+}
+
+func TestPruneRomMLayoutWithExtrasAndMultiLanguagePass(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "4")
+		if r.Method != http.MethodHead {
+			_, _ = io.WriteString(w, "data")
+		}
+	}))
+	defer server.Close()
+
+	root := t.TempDir()
+	oldURL := server.URL + "/setup_game_1.0_(64bit)_(100).exe"
+	newURL := server.URL + "/setup_game_2.0_(64bit)_(200).exe"
+	extraURL := server.URL + "/soundtrack.zip"
+
+	oldGame := Game{
+		ID:    3,
+		Title: "Some Game",
+		Downloads: []Downloadable{
+			{Language: "English", Platforms: Platform{Windows: []PlatformFile{{Name: "setup_game_1.0_(64bit)_(100).exe", ManualURL: &oldURL}}}},
+			{Language: "Deutsch", Platforms: Platform{Windows: []PlatformFile{{Name: "setup_game_1.0_(64bit)_(100).exe", ManualURL: &oldURL}}}},
+		},
+		Extras: []Extra{{Name: "Soundtrack", ManualURL: extraURL}},
+	}
+	for _, lang := range []string{"English", "Deutsch"} {
+		require.NoError(t, DownloadGameFiles(context.Background(), "token", oldGame, root, DownloadOptions{
+			Language: lang, Platform: "windows", Extras: true, RomMLayout: true, Threads: 1,
+		}, io.Discard))
+	}
+
+	newGame := Game{
+		ID:    3,
+		Title: "Some Game",
+		Downloads: []Downloadable{
+			{Language: "English", Platforms: Platform{Windows: []PlatformFile{{Name: "setup_game_2.0_(64bit)_(200).exe", ManualURL: &newURL}}}},
+			{Language: "Deutsch", Platforms: Platform{Windows: []PlatformFile{{Name: "setup_game_2.0_(64bit)_(200).exe", ManualURL: &newURL}}}},
+		},
+		Extras: []Extra{{Name: "Soundtrack", ManualURL: extraURL}},
+	}
+	cleanup := &InstallerCleanup{}
+	for _, lang := range []string{"English", "Deutsch"} {
+		require.NoError(t, DownloadGameFiles(context.Background(), "token", newGame, root, DownloadOptions{
+			Cleanup: cleanup, Language: lang, Platform: "windows", Extras: true, RomMLayout: true, Threads: 1,
+		}, io.Discard))
+	}
+	// Shared files across languages must not fail confirmation on the second pass;
+	// the shared 1.0 installer stays protected because both languages shared it.
+	removed, err := PruneOldInstallerVersions(root, "Some Game", DownloadOptions{
+		Cleanup: cleanup, Platform: "windows", RomMLayout: true,
+	})
+	require.NoError(t, err)
+	require.Empty(t, removed)
+}

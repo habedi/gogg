@@ -119,18 +119,28 @@ func getGameDownloadDirectory(dm *DownloadManager, game db.Game) (string, bool) 
 	return "", false
 }
 
-func readDownloadInfo(downloadDir string) (language, platform string) {
+func readDownloadInfo(downloadDir string) (languages, platforms []string) {
 	infoPath := filepath.Join(downloadDir, "download_info.json")
 	b, err := os.ReadFile(infoPath)
 	if err != nil {
-		return "", ""
+		return nil, nil
 	}
 	var info struct {
-		Language string `json:"language"`
-		Platform string `json:"platform"`
+		Language  string   `json:"language"`
+		Platform  string   `json:"platform"`
+		Languages []string `json:"languages"`
+		Platforms []string `json:"platforms"`
 	}
 	if json.Unmarshal(b, &info) != nil {
-		return "", ""
+		return nil, nil
 	}
-	return info.Language, info.Platform
+	languages = info.Languages
+	if len(languages) == 0 && info.Language != "" {
+		languages = []string{info.Language}
+	}
+	platforms = info.Platforms
+	if len(platforms) == 0 && info.Platform != "" {
+		platforms = []string{info.Platform}
+	}
+	return languages, platforms
 }

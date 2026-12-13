@@ -140,3 +140,32 @@ func TestParseRawDownloads_BadPlatformData(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(jsonData), &g))
 	assert.Empty(t, g.Downloads)
 }
+
+func TestGame_RoundTripsThroughMarshalAndUnmarshal(t *testing.T) {
+	jsonData := `{
+		"title": "Round Trip Game",
+		"downloads": [
+			["English", {"windows": [{"name": "setup.exe", "version": "1.0", "size": "1GB"}]}]
+		],
+		"extras": [],
+		"dlcs": [
+			{
+				"title": "Expansion",
+				"downloads": [
+					["English", {"windows": [{"name": "dlc_setup.exe", "version": "1.1", "size": "500MB"}]}]
+				],
+				"extras": []
+			}
+		]
+	}`
+	original := UnmarshalGameData(t, jsonData)
+	marshaled, err := json.MarshalIndent(original, "", "  ")
+	require.NoError(t, err)
+
+	var decoded client.Game
+	require.NoError(t, json.Unmarshal(marshaled, &decoded))
+	require.Equal(t, original.Title, decoded.Title)
+	require.Equal(t, original.Downloads, decoded.Downloads)
+	require.Len(t, decoded.DLCs, 1)
+	require.Equal(t, original.DLCs[0].ParsedDownloads, decoded.DLCs[0].ParsedDownloads)
+}

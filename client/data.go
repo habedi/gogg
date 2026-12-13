@@ -1,6 +1,9 @@
 package client
 
-import "encoding/json"
+import (
+	"bytes"
+	"encoding/json"
+)
 
 // GameLanguages is a map of language codes to their full names.
 var GameLanguages = map[string]string{
@@ -73,7 +76,7 @@ func (gd *Game) UnmarshalJSON(data []byte) error {
 	type Alias Game
 	// Unmarshal into a temporary value to avoid aliasing into a possibly nil receiver
 	var tmp struct {
-		RawDownloads [][]interface{} `json:"downloads"`
+		RawDownloads json.RawMessage `json:"downloads"`
 		Alias
 	}
 	if err := json.Unmarshal(data, &tmp); err != nil {
@@ -81,9 +84,23 @@ func (gd *Game) UnmarshalJSON(data []byte) error {
 	}
 	// Copy basic fields
 	*gd = Game(tmp.Alias)
+	gd.Downloads = nil
 
-	// Process RawDownloads for Game.
-	gd.Downloads = parseRawDownloads(tmp.RawDownloads)
+	// Process RawDownloads for Game. Accept both GOG's raw tuple format and
+	// the structured Downloadable slice written to metadata.json.
+	trimmed := bytes.TrimSpace(tmp.RawDownloads)
+	if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+		var rawTuples [][]interface{}
+		if err := json.Unmarshal(trimmed, &rawTuples); err == nil {
+			gd.Downloads = parseRawDownloads(rawTuples)
+		} else {
+			var parsed []Downloadable
+			if err := json.Unmarshal(trimmed, &parsed); err != nil {
+				return err
+			}
+			gd.Downloads = parsed
+		}
+	}
 
 	// Process DLC downloads.
 	for i, dlc := range gd.DLCs {

@@ -422,13 +422,8 @@ func executeDownload(dm *DownloadManager, q queuedDownload) error {
 			return
 		}
 
-		task.SetState(StateCompleted)
-		_ = task.Status.Set(fmt.Sprintf("Download completed. Files are stored in: %s", targetDir))
-		_ = task.Details.Set("")
-		_ = task.Progress.Set(1.0)
-		_ = task.FileStatus.Set("")
-		announceIfLast(dm, StateCompleted, q.game.Title)
-		// Persist download info for future update checks.
+		// Persist download info for future update checks before marking the task
+		// complete, so the status listener sees it immediately.
 		info := struct {
 			Language    string   `json:"language"`
 			Platform    string   `json:"platform"`
@@ -459,7 +454,9 @@ func executeDownload(dm *DownloadManager, q queuedDownload) error {
 			_ = os.WriteFile(filepath.Join(targetDir, "download_info.json"), data, 0644)
 		}
 
+		statusMsg := fmt.Sprintf("Download completed. Files are stored in: %s", targetDir)
 		if q.keepLatestFlag {
+			_ = task.Status.Set("Removing older installers...")
 			removed, pruneErr := client.PruneOldInstallerVersions(q.downloadPath, parsedGameData.Title,
 				client.DownloadOptions{Cleanup: cleanup, RomMLayout: q.rommLayoutFlag, LutrisLayout: q.lutrisLayoutFlag, Platform: q.platformName})
 			if pruneErr != nil {
@@ -467,11 +464,18 @@ func executeDownload(dm *DownloadManager, q queuedDownload) error {
 			}
 			if len(removed) > 0 {
 				log.Info().Strs("files", removed).Msg("Removed older installer versions")
-				_ = task.Status.Set(fmt.Sprintf(
+				statusMsg = fmt.Sprintf(
 					"Download completed. Files are stored in: %s. Removed %d older installer %s.",
-					targetDir, len(removed), filesWord(len(removed))))
+					targetDir, len(removed), filesWord(len(removed)))
 			}
 		}
+
+		task.SetState(StateCompleted)
+		_ = task.Status.Set(statusMsg)
+		_ = task.Details.Set("")
+		_ = task.Progress.Set(1.0)
+		_ = task.FileStatus.Set("")
+		announceIfLast(dm, StateCompleted, q.game.Title)
 	}()
 
 	return nil

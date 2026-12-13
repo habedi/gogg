@@ -1,6 +1,7 @@
 package gui
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -423,4 +424,53 @@ func TestApplyStatuses_KeepsTheFirstNoticedDate(t *testing.T) {
 	state.applyStatuses(gameStatuses{1: {Downloaded: true}})
 	require.True(t, state.statuses[1].ChangedAt.IsZero(),
 		"a downloaded update takes its date with it")
+}
+
+func TestComputeUpdateStatus_ReadsMarshaledMetadata(t *testing.T) {
+	app := test.NewApp()
+	defer app.Quit()
+
+	root := t.TempDir()
+	dir := filepath.Join(root, client.SanitizePath("Marshaled Game"))
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+
+	parsedOld, err := client.ParseGameData(gameDataWithVersion("Marshaled Game", "1.0"))
+	require.NoError(t, err)
+	marshaledOld, err := json.MarshalIndent(parsedOld, "", "  ")
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "metadata.json"), marshaledOld, 0o644))
+
+	prefs := app.Preferences()
+	prefs.SetString("lastUsedDownloadPath", root)
+	prefs.SetString("downloadForm.language", "en")
+	prefs.SetString("downloadForm.platform", "windows")
+	prefs.SetBool("downloadForm.scanDirsForDownloads", true)
+
+	games := []db.Game{{ID: 1, Title: "Marshaled Game", Data: gameDataWithVersion("Marshaled Game", "2.0")}}
+	state := newLibraryState()
+	computeUpdateStatus(state, &DownloadManager{Tasks: binding.NewUntypedList()}, games)
+
+	require.True(t, state.downloaded(1))
+	hasUpdate, diff := state.updateFor(1)
+	require.True(t, hasUpdate, "marshaled metadata.json must round-trip for update detection")
+	require.Equal(t, []string{"setup.exe (Windows): 1.0 → 2.0"}, diff)
+
+	db.Path = filepath.Join(t.TempDir(), "games.db")
+	require.NoError(t, db.InitDB())
+	t.Cleanup(func() { _ = db.CloseDB() })
+	require.NoError(t, db.UpsertTokenRecord(&db.Token{
+		AccessToken: "a", RefreshToken: "r", ExpiresAt: "2999-01-01T00:00:00Z",
+	}))
+	require.NoError(t, db.PutInGame(1, "Marshaled Game", gameDataWithVersion("Marshaled Game", "2.0")))
+	if os.Getenv("GOGG_API_BASE") == "" {
+		t.Setenv("GOGG_API_BASE", hangingStoreStub(t))
+	}
+	win := test.NewWindow(nil)
+	t.Cleanup(win.Close)
+
+	lt := LibraryTabUI(win, nil, &DownloadManager{Tasks: binding.NewUntypedList()}, openStores(), func() {})
+	t.Cleanup(lt.close)
+	lt.searchEntry.SetText("updates:yes")
+	require.Len(t, lt.listed(), 1)
+	require.Equal(t, 1, lt.listed()[0].ID)
 }

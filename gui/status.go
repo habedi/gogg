@@ -109,22 +109,33 @@ func statusesFor(dm *DownloadManager, games []db.Game) gameStatuses {
 			}
 			current, err3 := client.ParseGameData(game.Data)
 			if err3 == nil && oldMeta != nil {
-				infoLang, infoPlatform := readDownloadInfo(dir)
-				// The stored game data names languages in full, while the
-				// preference holds a code such as "en".
-				lang := client.GameLanguages[langPref]
-				if lang == "" {
-					lang = langPref
+				infoLangs, infoPlatforms := readDownloadInfo(dir)
+				langs := infoLangs
+				if len(langs) == 0 {
+					langs = []string{langPref}
 				}
-				platform := platformPref
-				if infoLang != "" {
-					lang = infoLang
+				platforms := infoPlatforms
+				if len(platforms) == 0 {
+					platforms = []string{platformPref}
 				}
-				if infoPlatform != "" {
-					platform = infoPlatform
+				oldMap := make(map[string]string)
+				newMap := make(map[string]string)
+				for _, rawLang := range langs {
+					// The stored game data names languages in full, while
+					// preferences and older manifests may hold a code such as "en".
+					lang := client.GameLanguages[rawLang]
+					if lang == "" {
+						lang = rawLang
+					}
+					for _, platform := range platforms {
+						for k, v := range buildVersionMapExtended(*oldMeta, lang, platform, includeExtrasUpdates, includeDLCUpdates, includePatchUpdates) {
+							oldMap[k] = v
+						}
+						for k, v := range buildVersionMapExtended(current, lang, platform, includeExtrasUpdates, includeDLCUpdates, includePatchUpdates) {
+							newMap[k] = v
+						}
+					}
 				}
-				oldMap := buildVersionMapExtended(*oldMeta, lang, platform, includeExtrasUpdates, includeDLCUpdates, includePatchUpdates)
-				newMap := buildVersionMapExtended(current, lang, platform, includeExtrasUpdates, includeDLCUpdates, includePatchUpdates)
 				diff := make([]string, 0)
 				for k, newVer := range newMap {
 					oldVer, ok := oldMap[k]

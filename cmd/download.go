@@ -23,6 +23,7 @@ import (
 	"github.com/rs/zerolog/log"
 	"github.com/schollz/progressbar/v3"
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
 )
 
 // formatBytes converts a byte count into a human-readable string (KB, MB, GB).
@@ -45,7 +46,26 @@ type cliProgressWriter struct {
 	fileProgress    map[string]struct{ current, total int64 }
 	fileBytes       map[string]int64
 	downloadedBytes int64
+	width           int
 	mu              sync.RWMutex
+}
+
+func (cw *cliProgressWriter) termWidth() int {
+	if cw.width > 0 {
+		return cw.width
+	}
+	if w, _, err := term.GetSize(int(os.Stderr.Fd())); err == nil && w > 0 {
+		return w
+	}
+	return 80
+}
+
+func (cw *cliProgressWriter) finish() {
+	cw.mu.Lock()
+	defer cw.mu.Unlock()
+	if cw.bar != nil {
+		_ = cw.bar.Finish()
+	}
 }
 
 func (cw *cliProgressWriter) Write(p []byte) (n int, err error) {
@@ -61,6 +81,7 @@ func (cw *cliProgressWriter) Write(p []byte) (n int, err error) {
 					progressbar.OptionSetDescription("Downloading..."),
 					progressbar.OptionSetWriter(os.Stderr),
 					progressbar.OptionShowBytes(true),
+					progressbar.OptionFullWidth(),
 					progressbar.OptionThrottle(200*time.Millisecond),
 					progressbar.OptionClearOnFinish(),
 					progressbar.OptionSpinnerType(14),
@@ -106,28 +127,46 @@ func (cw *cliProgressWriter) getFileStatusString() string {
 	}
 	sort.Strings(files)
 
-	var sb strings.Builder
-	fmt.Fprintf(&sb, "%d %s: ", len(files), filesWord(len(files)))
-	for i, file := range files {
-		if i >= statusFilesShown {
-			fmt.Fprintf(&sb, " +%d more", len(files)-statusFilesShown)
-			break
-		}
-		shortName := file
-		if len(shortName) > 20 {
-			shortName = "..." + shortName[len(shortName)-17:]
-		}
-		progress := cw.fileProgress[file]
-		percent := 0
-		if progress.total > 0 {
-			percent = int(float64(progress.current) / float64(progress.total) * 100)
-		}
-		if i > 0 {
-			sb.WriteString(" | ")
-		}
-		fmt.Fprintf(&sb, "%s %d%%", shortName, percent)
+	maxDesc := cw.termWidth() - 52
+	if maxDesc < 24 {
+		maxDesc = 24
 	}
-	return sb.String()
+
+	format := func(limit, nameLimit int) string {
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "%d %s: ", len(files), filesWord(len(files)))
+		for i, file := range files {
+			if i >= limit {
+				fmt.Fprintf(&sb, " +%d more", len(files)-limit)
+				break
+			}
+			shortName := file
+			if len(shortName) > nameLimit {
+				shortName = "..." + shortName[len(shortName)-(nameLimit-3):]
+			}
+			progress := cw.fileProgress[file]
+			percent := 0
+			if progress.total > 0 {
+				percent = int(float64(progress.current) / float64(progress.total) * 100)
+			}
+			if i > 0 {
+				sb.WriteString(" | ")
+			}
+			fmt.Fprintf(&sb, "%s %d%%", shortName, percent)
+		}
+		return sb.String()
+	}
+
+	for _, attempt := range []struct{ limit, nameLimit int }{
+		{statusFilesShown, 20},
+		{statusFilesShown, 12},
+		{1, 16},
+	} {
+		if s := format(attempt.limit, attempt.nameLimit); len(s) <= maxDesc {
+			return s
+		}
+	}
+	return fmt.Sprintf("Downloading %d %s", len(files), filesWord(len(files)))
 }
 
 func filesWord(n int) string {
@@ -307,6 +346,7 @@ func executeDownload(ctx context.Context, authService *auth.Service, gameID int,
 			LutrisLayout: lutrisLayoutFlag, SkipVerify: noVerifyFlag,
 			Threads: numThreads, Connections: connections,
 		}, progressWriter)
+	progressWriter.finish()
 	if err != nil {
 		var e *clierr.Error
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
