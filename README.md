@@ -13,7 +13,7 @@
 [![Total Downloads](https://img.shields.io/github/downloads/habedi/gogg/total.svg?style=flat&labelColor=282c34&logo=github)](https://github.com/habedi/gogg/releases)
 
 </div>
-    
+
 ---
 
 Gogg is a minimalistic tool for downloading game files from [GOG.com](https://www.gog.com/).
