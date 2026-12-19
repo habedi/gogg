@@ -105,7 +105,6 @@ jobs:
             mingw-w64-x86_64-go
             mingw-w64-x86_64-gcc
             mingw-w64-x86_64-pkg-config
-            mingw-w64-x86_64-freeglut
 
       - name: Run tests
         shell: msys2 {0}
